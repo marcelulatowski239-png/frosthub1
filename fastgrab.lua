@@ -1,5 +1,5 @@
--- fastgrab.lua — Steal a Brainrot, prompty z AnimalPodiums
-print("✅ fastgrab.lua SAB START")
+-- fastgrab.lua — Steal a Brainrot, trzyma pasek do końca
+print("✅ fastgrab.lua SAB v4 START")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,8 +8,15 @@ local LP = Players.LocalPlayer
 
 local enabled = true
 local grabbed = 0
-local promptCD = {}
 local lastReport = 0
+
+-- trzymane prompty (pasek w trakcie ładowania)
+local holding = {}   -- [prompt] = true
+local cooldown = {}  -- [prompt] = tick()
+local holdStart = {} -- [prompt] = tick()
+
+local HOLD_TIME = 2.2 -- maksymalny czas trzymania paska (sekundy)
+local RELEASE_AFTER = 0.25 -- przerwa po puszczeniu zanim spróbujemy znowu
 
 local function report(str)
     if tick() - lastReport > 1 then
@@ -27,21 +34,52 @@ local function getMyPos()
     return root and root.Position or nil
 end
 
-local function fireStealPrompt(prompt)
-    if not prompt or not prompt.Parent then return end
-    local now = tick()
-    if promptCD[prompt] and now - promptCD[prompt] < 0.15 then return end
-    promptCD[prompt] = now
+local function getPromptPos(prompt)
+    local par = prompt.Parent
+    if not par then return nil end
+    if par:IsA("BasePart") then return par.Position end
+    if par:IsA("Attachment") and par.Parent and par.Parent:IsA("BasePart") then
+        return par.Parent.Position
+    end
+    if par:IsA("Model") then
+        local p = par:FindFirstChildWhichIsA("BasePart")
+        if p then return p.Position end
+    end
+    return nil
+end
+
+-- 1. Start trzymania
+local function beginHold(prompt)
+    if holding[prompt] then return end
+    holding[prompt] = true
+    holdStart[prompt] = tick()
     grabbed = grabbed + 1
 
-    -- 1. fireproximityprompt (najczęstsze w executorach)
+    pcall(function()
+        prompt.HoldDuration = 0
+        prompt.MaxActivationDistance = 100
+        prompt.RequiresLineOfSight = false
+        prompt.Enabled = true
+    end)
+
+    -- fireproximityprompt odpala natychmiastowy trigger (niektóre executorki)
     pcall(function()
         if fireproximityprompt then
             fireproximityprompt(prompt, 0)
         end
     end)
 
-    -- 2. getconnections na Triggered
+    -- InputHoldBegin trzyma pasek
+    pcall(function() prompt:InputHoldBegin() end)
+
+    -- firesignal na hold start
+    pcall(function()
+        if firesignal then
+            firesignal(prompt.PromptButtonHoldBegan)
+        end
+    end)
+
+    -- Triggered (natychmiastowe)
     pcall(function()
         if getconnections then
             local conns = getconnections(prompt.Triggered)
@@ -51,27 +89,33 @@ local function fireStealPrompt(prompt)
             end
         end
     end)
+end
 
-    -- 3. InputHoldBegin/End + Fire
-    pcall(function() prompt:InputHoldBegin() end)
-    task.delay(0.02, function() pcall(function() prompt:InputHoldEnd() end) end)
-    task.delay(0.03, function() pcall(function() prompt:Fire() end) end)
+-- 2. Puszczenie (po zakończeniu paska lub timeout)
+local function endHold(prompt, success)
+    if not holding[prompt] then return end
+    holding[prompt] = nil
+    cooldown[prompt] = tick()
+    holdStart[prompt] = nil
 
-    -- 4. firesignal
-    task.delay(0.04, function()
-        pcall(function()
-            if firesignal then
-                firesignal(prompt.PromptButtonHoldBegan)
-                firesignal(prompt.PromptButtonHoldEnded)
-            end
-        end)
+    pcall(function() prompt:InputHoldEnd() end)
+    pcall(function() prompt:Fire() end)
+    pcall(function()
+        if firesignal then
+            firesignal(prompt.PromptButtonHoldEnded)
+        end
     end)
+
+    if success then
+        print("[FastGrab] ✅ zebrane (było trzymane " .. string.format("%.2f", tick() - (cooldown[prompt] or tick())) .. "s)")
+    end
 end
 
 local function scan()
     if not enabled then return end
     local myPos = getMyPos()
     if not myPos then return end
+    local now = tick()
 
     local plots = WS:FindFirstChild("Plots")
     if not plots then
@@ -79,8 +123,7 @@ local function scan()
         return
     end
 
-    local found = 0
-    local fired = 0
+    local candidates = {}
 
     for _, plot in ipairs(plots:GetChildren()) do
         local podiums = plot:FindFirstChild("AnimalPodiums")
@@ -91,26 +134,12 @@ local function scan()
                 if isP then
                     local action = ""
                     pcall(function() action = (obj.ActionText or ""):lower() end)
-                    if action:find("steal") or action == "" then
-                        local par = obj.Parent
-                        local promptPos = nil
-                        pcall(function()
-                            if par and par:IsA("BasePart") then
-                                promptPos = par.Position
-                            elseif par and par:IsA("Attachment") and par.Parent and par.Parent:IsA("BasePart") then
-                                promptPos = par.Parent.Position
-                            end
-                        end)
-
-                        if promptPos then
-                            local dist = (promptPos - myPos).Magnitude
-                            if dist <= 60 then
-                                found = found + 1
-                                local before = grabbed
-                                fireStealPrompt(obj)
-                                if grabbed > before then
-                                    fired = fired + 1
-                                end
+                    if action:find("steal") or action:find("kradn") or action == "" then
+                        local pos = getPromptPos(obj)
+                        if pos then
+                            local dist = (pos - myPos).Magnitude
+                            if dist <= 80 then
+                                candidates[#candidates + 1] = { prompt = obj, dist = dist }
                             end
                         end
                     end
@@ -119,11 +148,39 @@ local function scan()
         end
     end
 
-    report(string.format("prompty:%d odpalone:%d grabbed:%d", found, fired, grabbed))
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+    -- zacznij trzymanie dla najbliższego, jeśli nie trzymamy
+    if #candidates > 0 then
+        local target = candidates[1].prompt
+        if not holding[target] and (not cooldown[target] or now - cooldown[target] > RELEASE_AFTER) then
+            beginHold(target)
+        end
+    end
+
+    -- sprawdź wszystkie trzymane prompty: czy pasek się zamknął albo minął timeout
+    for prompt, startT in pairs(holdStart) do
+        local elapsed = now - startT
+        local done = false
+        -- jeśli gra sama wyłączyła prompt / zniknął z drzewa → sukces
+        pcall(function()
+            if not prompt or not prompt.Parent or not prompt.Enabled then
+                done = true
+            end
+        end)
+
+        if done or elapsed >= HOLD_TIME then
+            endHold(prompt, done)
+        end
+    end
+
+    report(string.format("kandydaci:%d trzymane:%d grabbed:%d", #candidates, (function()
+        local c = 0; for _ in pairs(holding) do c = c + 1 end; return c
+    end)(), grabbed))
 end
 
 task.spawn(function()
-    while task.wait(0.1) do
+    while task.wait(0.05) do
         pcall(scan)
     end
 end)
@@ -136,4 +193,4 @@ UIS.InputBegan:Connect(function(inp, gp)
     end
 end)
 
-print("✅ fastgrab.lua SAB READY — G = ON/OFF")
+print("✅ fastgrab.lua SAB v4 READY — G = ON/OFF")
