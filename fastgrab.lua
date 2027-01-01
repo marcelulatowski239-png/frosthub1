@@ -1,20 +1,30 @@
--- fastgrab.lua — test bez filtra, zbiera wszystko w promieniu 100 studów
-print("✅ fastgrab.lua test start")
+-- fastgrab.lua — uniwersalny, sam wykrywa co robić
+print("✅ fastgrab.lua START")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local VU = game:GetService("VirtualUser")
 local WS = game:GetService("Workspace")
 local LP = Players.LocalPlayer
 
 local enabled = true
 local grabbed = 0
+local lastReport = 0
+local lastPromptFire = 0
+local lastKeyE = 0
 local promptCD = {}
 local clickCD = {}
 local touchCD = {}
-local lastScanReport = 0
 
-local function firePrompt(prompt)
-    if not prompt or not prompt.Enabled then return end
+local function report(str)
+    if tick() - lastReport > 1 then
+        lastReport = tick()
+        print("[FastGrab] " .. str)
+    end
+end
+
+local function firePrompt(prompt, part)
+    if not prompt then return end
     local now = tick()
     if promptCD[prompt] and now - promptCD[prompt] < 0.1 then return end
     promptCD[prompt] = now
@@ -27,23 +37,62 @@ local function firePrompt(prompt)
         prompt.Enabled = true
     end)
 
+    -- 1. InputHoldBegin/End
     pcall(function() prompt:InputHoldBegin() end)
-    task.delay(0.02, function() pcall(function() prompt:InputHoldEnd() end) end)
-    task.delay(0.01, function() pcall(function() prompt:Fire() end) end)
-    pcall(function()
-        if firesignal then
-            firesignal(prompt.PromptButtonHoldBegan)
-            firesignal(prompt.PromptButtonHoldEnded)
+    task.delay(0.01, function()
+        pcall(function() prompt:InputHoldEnd() end)
+    end)
+
+    -- 2. Fire
+    task.delay(0.02, function()
+        pcall(function() prompt:Fire() end)
+    end)
+
+    -- 3. firesignal
+    task.delay(0.03, function()
+        pcall(function()
+            if firesignal then
+                firesignal(prompt.PromptButtonHoldBegan)
+                firesignal(prompt.PromptButtonHoldEnded)
+            end
+        end)
+    end)
+
+    -- 4. prawdziwy klawisz E (gdyby gra wymagała naciśnięcia)
+    task.delay(0.05, function()
+        local nowE = tick()
+        if nowE - lastKeyE < 0.1 then return end
+        lastKeyE = nowE
+        pcall(function()
+            VU:CaptureController()
+            VU:SendKeyEvent(Enum.KeyCode.E, true)
+            task.wait(0.02)
+            VU:SendKeyEvent(Enum.KeyCode.E, false)
+        end)
+    end)
+
+    -- 5. klik w stronę obiektu (mouse1)
+    task.delay(0.06, function()
+        if part then
+            pcall(function()
+                local cam = WS.CurrentCamera
+                local sp, on = cam:WorldToViewportPoint(part.Position)
+                if on then
+                    VU:CaptureController()
+                    VU:ClickButton1(Vector2.new(sp.X, sp.Y))
+                end
+            end)
         end
     end)
 end
 
-local function fireClick(det)
+local function fireClick(det, part)
     if not det then return end
     local now = tick()
     if clickCD[det] and now - clickCD[det] < 0.1 then return end
     clickCD[det] = now
     grabbed = grabbed + 1
+
     pcall(function()
         det.MaxActivationDistance = 200
         det.Enabled = true
@@ -59,6 +108,19 @@ local function fireClick(det)
             end
         end
     end)
+    -- plus klik w sam obiekt
+    if part then
+        task.delay(0.02, function()
+            pcall(function()
+                local cam = WS.CurrentCamera
+                local sp, on = cam:WorldToViewportPoint(part.Position)
+                if on then
+                    VU:CaptureController()
+                    VU:ClickButton1(Vector2.new(sp.X, sp.Y))
+                end
+            end)
+        end)
+    end
 end
 
 local function fireTouch(part, root)
@@ -67,6 +129,7 @@ local function fireTouch(part, root)
     if touchCD[part] and now - touchCD[part] < 0.1 then return end
     touchCD[part] = now
     grabbed = grabbed + 1
+
     pcall(function()
         if firetouchinterest then
             firetouchinterest(root, part, 0)
@@ -80,6 +143,7 @@ local function scan()
     local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not root then return end
     local myPos = root.Position
+    local cam = WS.CurrentCamera
 
     local foundP, foundC, foundT = 0, 0, 0
     local list = WS:GetDescendants()
@@ -99,7 +163,7 @@ local function scan()
             end)
             if dist <= 100 then
                 foundP = foundP + 1
-                firePrompt(obj)
+                firePrompt(obj, par)
             end
         else
             local isC = false
@@ -114,7 +178,7 @@ local function scan()
                 end)
                 if dist <= 100 then
                     foundC = foundC + 1
-                    fireClick(obj)
+                    fireClick(obj, par)
                 end
             else
                 local isT = false
@@ -136,12 +200,7 @@ local function scan()
         end
     end
 
-    if tick() - lastScanReport > 2 then
-        lastScanReport = tick()
-        if foundP > 0 or foundC > 0 or foundT > 0 then
-            print(string.format("[FastGrab] prompts:%d clicks:%d touches:%d grabbed:%d", foundP, foundC, foundT, grabbed))
-        end
-    end
+    report(string.format("prompts:%d clicks:%d touches:%d grabbed:%d", foundP, foundC, foundT, grabbed))
 end
 
 task.spawn(function()
@@ -158,4 +217,4 @@ UIS.InputBegan:Connect(function(inp, gp)
     end
 end)
 
-print("✅ fastgrab.lua TEST loaded — G = ON/OFF")
+print("✅ fastgrab.lua READY — G = ON/OFF")
